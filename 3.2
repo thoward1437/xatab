@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# security_hardening_setup.sh
+# Базовое усиление безопасности системы
+
+OUT="hardening_$(date +%Y%m%d_%H%M%S).txt"
+log() { echo "$1" | tee -a "$OUT"; }
+
+log "[*] Старт усиления безопасности"
+
+log "=== 1. FIM — установка AIDE ==="
+if ! command -v aide >/dev/null; then
+    apt install aide -y 2>/dev/null || yum install aide -y
+fi
+aideinit 2>/dev/null || true
+log "AIDE установлен"
+
+log "=== 2. Установка HIDS (Wazuh/OSSEC) — шаблон ==="
+log "Добавьте Wazuh repo и выполните его установку при необходимости"
+
+log "=== 3. SSH Hardening ==="
+sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
+sed -i 's/#PermitRootLogin yes/PermitRootLogin no/' /etc/ssh/sshd_config
+systemctl restart sshd
+log "SSH настроен на безопасный режим"
+
+log "=== 4. Fail2ban ==="
+apt install fail2ban -y 2>/dev/null || yum install fail2ban -y
+systemctl enable --now fail2ban
+log "Fail2ban включён"
+
+log "=== 5. Отключение ненужных сервисов ==="
+systemctl disable --now avahi-daemon 2>/dev/null || true
+systemctl disable --now cups 2>/dev/null || true
+log "Неиспользуемые службы отключены"
+
+log "[*] Усиление завершено. См. $OUT"
