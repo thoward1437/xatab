@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# system_recovery_procedure.sh
+# Безопасная очистка и восстановление
+
+TS=$(date +%Y%m%d_%H%M%S)
+OUT="recovery_${TS}"
+mkdir -p "$OUT"
+
+log() { echo "$(date) $1" | tee -a "$OUT/recovery.log"; }
+
+log "[*] Начало процедуры восстановления"
+
+log "=== 1. Создание резервных копий ==="
+tar -czf "$OUT/config_backup.tar.gz" /etc 2>/dev/null
+log "Бэкап сохранён в $OUT/config_backup.tar.gz"
+
+log "=== 2. Проверка целостности системных файлов ==="
+if command -v debsums >/dev/null; then
+    debsums -s | tee -a "$OUT/integrity_check.txt"
+elif command -v rpm >/dev/null; then
+    rpm -Va | tee -a "$OUT/integrity_check.txt"
+else
+    echo "Нет утилиты проверки. Пропуск." | tee -a "$OUT/integrity_check.txt"
+fi
+
+log "=== 3. Карантин подозрительных файлов ==="
+if [[ -f suspicious_files.txt ]]; then
+    mkdir -p "$OUT/quarantine"
+    while read file; do
+        if [[ -f "$file" ]]; then
+            mv "$file" "$OUT/quarantine/"
+            log "Перемещено в карантин: $file"
+        fi
+    done < suspicious_files.txt
+else
+    log "Файла suspicious_files.txt нет — пропуск"
+fi
+
+log "=== 4. Восстановление конфигураций ==="
+# примеры: можно расширить
+cp -f /usr/share/defaults/sshd_config /etc/ssh/sshd_config 2>/dev/null || true
+
+log "=== 5. Верификация ==="
+sha256sum $OUT/* > "$OUT/checksums.txt"
+
+log "[*] Восстановление завершено"
+echo "Папка отчёта: $OUT"
