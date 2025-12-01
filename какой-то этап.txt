@@ -1,0 +1,5 @@
+# suspicious if: established outbound connection to remote IP on uncommon port, process name is sh/bash/python/perl
+ss -tunap | awk '$1=="ESTAB"' | while read -r line; do
+  echo "$line" | grep -E 'ESTAB' && echo "$line"
+done | grep -E ':([1-9][0-9]{3,})' > suspicious.txt
+# затем для каждого PID сделать readlink /proc/$pid/exe

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# system_recovery_procedure.sh
+set -euo pipefail
+TS=$(date +"%Y%m%d_%H%M%S")
+OUTDIR="/var/backups/ir_recovery_${TS}"
+mkdir -p "$OUTDIR"
+LOG="${OUTDIR}/recovery.log"
+echo "Recovery run at $(date -Iseconds)" > "$LOG"
+
+log(){ echo "$(date -Iseconds) $*" | tee -a "$LOG"; }
+
+log "Creating backup of critical configs..."
+CP_LIST=("/etc/passwd" "/etc/shadow" "/etc/ssh/sshd_config" "/etc/hosts" "/etc/cron*" "/etc/systemd/system")
+tar -czf "${OUTDIR}/configs_backup_${TS}.tar.gz" ${CP_LIST[@]} 2>>"$LOG" || true
+log "Backup saved to ${OUTDIR}/configs_backup_${TS}.tar.gz"
+
+log "Scanning package integrity..."
+if command -v debsums >/dev/null 2>&1; then
+  debsums -s 2>>"$LOG" || true
+elif command -v rpm >/dev/null 2>&1; then
+  rpm -Va 2>>"$LOG" || true
+else
+  log "No package-verifier found (debsums/rpm). Manual verification required."
+fi
+
+log "Quarantining suspicious files (if any found by previous analysis)..."
+QUARANTINE="${OUTDIR}/quarantine"
+mkdir -p "$QUARANTINE"
+# Example: move files listed in suspicious_files.txt (should be prepared by analyst)
+if [[ -f "./suspicious_files.txt" ]]; then
+  while IFS= read -r f; do
+    if [[ -e "$f" ]]; then
+      mv "$f" "$QUARANTINE/" && log "Moved $f to quarantine"
+    fi
+  done < "./suspicious_files.txt"
+else
+  log "No suspicious_files.txt found; skipping quarantine."
+fi
+
+log "Post-recovery validation: recompute checksums of backed up files"
+find "$OUTDIR" -type f -exec sha256sum {} \; > "${OUTDIR}/recovery_checksums.sha256"
+
+log "Recovery script finished. Review $LOG and quarantine before deletion."
+echo "Recovery complete. See $OUTDIR"

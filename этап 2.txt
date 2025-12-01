@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# timeline_analyzer.py
+# Простой timeline агрегатор и визуализатор
+import argparse, csv, os, sys, datetime
+from pathlib import Path
+import pandas as pd
+import matplotlib.pyplot as plt
+
+def scan_fs_timestamps(outputs_dir):
+    rows = []
+    for f in Path(outputs_dir).rglob('fstime_snapshot.txt'):
+        with open(f, 'r', encoding='utf-8', errors='ignore') as fh:
+            for line in fh:
+                try:
+                    ts_str, path = line.strip().split(' ', 1)
+                    ts = float(ts_str)
+                    rows.append({'source': str(f), 'timestamp': datetime.datetime.fromtimestamp(ts), 'event': 'file_mtime', 'path': path})
+                except Exception:
+                    continue
+    return pd.DataFrame(rows)
+
+def scan_logs(outputs_dir, patterns=None):
+    rows = []
+    for logf in Path(outputs_dir).rglob('*.log'):
+        # lightweight parse: take lines with date-like prefix
+        with open(logf, 'r', encoding='utf-8', errors='ignore') as fh:
+            for ln in fh:
+                # try to parse timestamp at start of line
+                try:
+                    # generic approach: look for YYYY-MM-DD or Mmm dd HH:MM:SS
+                    if ln[:4].isdigit() and ln[4] == '-':
+                        ts_str = ln[:19]
+                        ts = datetime.datetime.fromisoformat(ts_str)
+                    else:
+                        # try syslog format: "Nov 20 12:34:56"
+                        ts = None
+                    rows.append({'source': str(logf), 'timestamp': ts, 'event': 'log_line', 'line': ln.strip()})
+                except Exception:
+                    rows.append({'source': str(logf), 'timestamp': None, 'event': 'log_line', 'line': ln.strip()})
+    return pd.DataFrame(rows)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--inputs', required=True, help='путь к папке outputs (может содержать несколько ir_* подпапок)')
+    ap.add_argument('--out', default='timeline_report.csv')
+    ap.add_argument('--plot', default='timeline.png')
+    args=ap.parse_args()
+
+    print('Scanning filesystem timestamps...')
+    df_fs = scan_fs_timestamps(args.inputs)
+    print('Scanning logs...')
+    df_logs = scan_logs(args.inputs)
+    # normalize: keep limited columns
+    df_fs = df_fs[['timestamp','event','path','source']].dropna(subset=['timestamp'])
+    df_logs = df_logs[['timestamp','event','line','source']]
+
+    # try to infer timestamps in logs (very basic)
+    df_logs['timestamp'] = df_logs['timestamp'].fillna(pd.NaT)
+    # merge
+    df = pd.concat([df_fs.rename(columns={'path':'detail'}), df_logs.rename(columns={'line':'detail'})], sort=False)
+    df = df.sort_values('timestamp', na_position='last').reset_index(drop=True)
+    df.to_csv(args.out, index=False)
+    print('Saved CSV ->', args.out)
+
+    # plot simple timeline: for readability sample top N recent events
+    df_plot = df.dropna(subset=['timestamp']).tail(200)
+    if df_plot.empty:
+        print('Нет событий с таймстампом для построения графика.')
+        return
+    plt.figure(figsize=(12,4))
+    y = range(len(df_plot))
+    plt.hlines(y, df_plot['timestamp'], df_plot['timestamp'])
+    plt.yticks(y, df_plot['detail'].str[:60])
+    plt.xlabel('Time')
+    plt.title('Timeline (last {} events)'.format(len(df_plot)))
+    plt.tight_layout()
+    plt.savefig(args.plot)
+    print('Saved plot ->', args.plot)
+
+if name == '__main__':
+    main()

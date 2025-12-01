@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# incident_response_toolkit.sh
+# Версия: 2025-12-01
+# Назначение: минимально-инвазивный сбор данных при инциденте
+# Конфиг: ../configs/ir_toolkit.conf
+
+set -euo pipefail
+
+# --- helper functions ---
+timestamp() { date +"%Y%m%d_%H%M%S"; }
+log() { echo "$(date -Iseconds)  $*"; echo "$(date -Iseconds)  $*" >> "$LOGFILE"; }
+safe_exec() { "$@" 2>>"$OUTDIR/errors.log" || true; }
+
+# --- paths & config ---
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="${SCRIPT_DIR}/../configs/ir_toolkit.conf"
+# default values (overwritten by conf if exists)
+OUTROOT="${SCRIPT_DIR}/../outputs"
+SAMPLE_RATE=1          # 1 = collect immediately (higher -> less frequent in loops)
+MAX_RUNTIME=300        # max seconds for long collectors (defensive)
+SHA_CMD="sha256sum"
+
+# load config if present
+if [[ -f "$CONF" ]]; then
+  # simple KEY=VALUE file
+  source "$CONF"
+fi
+
+TS=$(timestamp)
+OUTDIR="${OUTROOT}/ir_${TS}"
+mkdir -p "$OUTDIR"
+LOGFILE="${OUTDIR}/tool.log"
+echo "Incident Response Toolkit run at $(date -Iseconds)" > "$LOGFILE"
+
+log "Output dir: $OUTDIR"
+log "Config used: $CONF (if exists)"
+
+# --- 1. Dump all running processes with full executable paths ---
+PROC_FILE="${OUTDIR}/processes.txt"
+log "Collecting processes -> $PROC_FILE"
+{
+  printf "PID\tETIMES(s)\tUSER\tCMDLINE\tEXE_PATH\n"
+  # iterate pids (non-blocking)
+  for pid in $(ls /proc | grep -E '^[0-9]+$' || true); do
+    if [[ -r "/proc/$pid/cmdline" ]]; then
+      etimes=$(awk '{print $1}' "/proc/$pid/stat" 2>/dev/null || echo "-")
+      user=$(ps -o user= -p "$pid" 2>/dev/null || echo "-")
+      cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || echo "N/A")
+      exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || echo "N/A")
+      printf "%s\t%s\t%s\t%s\t%s\n" "$pid" "$etimes" "$user" "${cmdline}" "$exe"
+    fi
+  done
+} > "$PROC_FILE" 2>"$OUTDIR/processes_errors.log" &
+
+# --- 2. Network connections (ss preferred) ---
+NET_FILE="${OUTDIR}/network_connections.txt"
+log "Collecting network connections -> $NET_FILE"
+if command -v ss >/dev/null 2>&1; then
+  safe_exec ss -tunap > "$NET_FILE"
+else
+  safe_exec netstat -tunap > "$NET_FILE"
+fi
+
+# --- 3. Loaded kernel modules ---
+LSMOD_FILE="${OUTDIR}/lsmod.txt"
+log "Collecting kernel modules -> $LSMOD_FILE"
+safe_exec lsmod > "$LSMOD_FILE"
+
+# --- 4. Scheduler jobs (cron & systemd timers) ---
+CRON_FILE="${OUTDIR}/cron_jobs.txt"
+log "Collecting cron jobs -> $CRON_FILE"
+# system-wide crontab
+safe_exec crontab -l -u root 2>/dev/null >> "$CRON_FILE" || true
+# all users in /var/spool/cron
+safe_exec ls /var/spool/cron/crontabs 2>/dev/null | while read -r u; do
+  echo "=== crontab for $u ==="
+  safe_exec crontab -l -u "$u" 2>/dev/null
+done >> "$CRON_FILE" || true
+
+SYSTEMD_TIMERS="${OUTDIR}/systemd_timers.txt"
+if command -v systemctl >/dev/null 2>&1; then
+  log "Collecting systemd timers -> $SYSTEMD_TIMERS"
+  safe_exec systemctl list-timers --all --no-pager > "$SYSTEMD_TIMERS" || true
+fi
+
+# --- 5. Filesystem timestamp snapshot (root-owned) - limited scan to reduce impact ---
+TSNAP="${OUTDIR}/fstime_snapshot.txt"
+SCANDIRS=("${SCAN_DIRS[@]:-"/etc /usr/bin /usr/sbin /var/log /home"}")
+log "Collecting lightweight filesystem timestamps (dirs: ${SCANDIRS[*]}) -> $TSNAP"
+{
+  for d in ${SCANDIRS[@]}; do
+    safe_exec find "$d" -maxdepth 3 -type f -printf '%T@ %p\n' 2>/dev/null || true
+  done
+} > "$TSNAP" &
+
+# --- 6. Collect key logs (configurable) ---
+LOGTARGETS=("${LOG_FILES[@]:-"/var/log/syslog /var/log/messages /var/log/auth.log /var/log/secure /var/log/daemon.log"}")
+log "Collecting logs (targets = ${LOGTARGETS[*]})"
+for f in ${LOGTARGETS[@]}; do
+  if [[ -r "$f" ]]; then
+    safe_exec cp --preserve=timestamps "$f" "$OUTDIR/" || true
+  fi
+done
+
+# journalctl (if systemd)
+if command -v journalctl >/dev/null 2>&1; then
+  log "Collecting journalctl (last 7d)"
+  safe_exec journalctl --since "7 days ago" --no-pager > "${OUTDIR}/journal_last7d.log" || true
+fi
+
+# wait for backgrounded collectors to finish (bounded)
+log "Waiting for short collectors to finish (max ${MAX_RUNTIME}s)..."
+wait
+
+# --- 7.
+Calculate SHA-256 checksums of collected files ---
+log "Calculating SHA-256 checksums for $OUTDIR"
+(find "$OUTDIR" -type f -not -name 'errors.log' -not -name 'tool.log' -print0 | sort -z) \
+  | xargs -0 -n1 "$SHA_CMD" > "${OUTDIR}/checksums.sha256" 2>>"$OUTDIR/errors.log" || true
+
+# --- 8. Finalize and print summary ---
+SUMMARY="${OUTDIR}/summary.txt"
+cat > "$SUMMARY" <<EOF
+IR Toolkit run summary
+Timestamp: $(date -Iseconds)
+Output directory: $OUTDIR
+Files collected:
+ - processes: $PROC_FILE
+ - network: $NET_FILE
+ - kernel modules: $LSMOD_FILE
+ - cron jobs: $CRON_FILE
+ - systemd timers: $SYSTEMD_TIMERS
+ - fs timestamp snapshot: $TSNAP
+ - journal: ${OUTDIR}/journal_last7d.log
+ - checksums: ${OUTDIR}/checksums.sha256
+EOF
+
+log "Run complete. Summary written to $SUMMARY"
+echo "Done. Output folder: $OUTDIR"
