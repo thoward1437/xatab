@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# persistence_checker.sh
+# Проверка скрытых механизмов персистентности в системе
+
+OUT="persistence_report_$(date +%Y%m%d_%H%M%S).txt"
+echo "[*] Отчёт о персистентности — $(date)" > "$OUT"
+
+log() { echo "$1" | tee -a "$OUT"; }
+
+log "=== 1. systemd автозапуск ==="
+systemctl list-unit-files --state=enabled | tee -a "$OUT"
+
+log "=== 2. Cron (все пользователи) ==="
+for u in $(cut -f1 -d: /etc/passwd); do
+    echo "--- Cron для пользователя $u ---" | tee -a "$OUT"
+    crontab -l -u "$u" 2>/dev/null | tee -a "$OUT"
+done
+
+log "=== 3. Cron каталоги ==="
+ls -la /etc/cron* | tee -a "$OUT"
+
+log "=== 4. init.d ==="
+ls -la /etc/init.d | tee -a "$OUT"
+
+log "=== 5. Shell-профили пользователей ==="
+grep -R --line-number -E "curl|wget|base64|nc|bash -i" /home /root 2>/dev/null | tee -a "$OUT"
+
+log "=== 6. LD_PRELOAD ==="
+if [[ -f /etc/ld.so.preload ]]; then
+    echo "[!] Обнаружен LD_PRELOAD:" | tee -a "$OUT"
+    cat /etc/ld.so.preload | tee -a "$OUT"
+else
+    echo "LD_PRELOAD не используется" | tee -a "$OUT"
+fi
+
+log "=== 7. PAM модули ==="
+ls -la /etc/pam.d | tee -a "$OUT"
+
+log "=== Конец отчёта ==="
+echo "Отчёт сохранён в $OUT"
