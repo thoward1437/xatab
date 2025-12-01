@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# network_activity_monitor.sh
+# Анализ сетевой активности и выявление подозрительных соединений
+
+OUT="network_analysis_$(date +%Y%m%d_%H%M%S).txt"
+echo "[*] Анализ сетевой активности — $(date)" > "$OUT"
+
+log() { echo "$1" | tee -a "$OUT"; }
+
+log "=== 1. Текущие сетевые соединения ==="
+ss -tunap | tee -a "$OUT"
+
+log "=== 2. Обнаружение reverse-shell паттернов ==="
+ss -tunap | grep -E "ESTAB" | grep -E "bash|sh|python|perl|nc|php" | tee -a "$OUT"
+
+log "=== 3. Выявление соединений на нестандартные порты ==="
+ss -tunap | awk '$5 ~ /:[3-9][0-9]{3,5}/' | tee -a "$OUT"
+
+log "=== 4. Анти-C2 фильтр (черный список IP) ==="
+
+THREATS="threatlist.txt"
+if [[ -f "$THREATS" ]]; then
+    while read ip; do
+        grep "$ip" /proc/net/tcp* >> "$OUT"
+    done < "$THREATS"
+else
+    echo "Файл threatlist.txt отсутствует — пропуск" | tee -a "$OUT"
+fi
+
+log "=== Конец анализа ==="
+echo "Сохранено в $OUT"
